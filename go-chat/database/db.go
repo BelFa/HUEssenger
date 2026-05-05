@@ -11,7 +11,6 @@ import (
 var DB *sql.DB
 
 func InitDB() {
-	// Настройки подключения (замени password на свой)
 	connStr := "host=localhost port=5432 user=postgres password=your_password dbname=go_chat sslmode=disable"
 
 	var err error
@@ -24,7 +23,7 @@ func InitDB() {
 		log.Fatal("База недоступна:", err)
 	}
 
-	// Твоя схема таблиц
+	// Очищенная схема таблиц
 	schema := `
 	CREATE TABLE IF NOT EXISTS users (
 		id SERIAL PRIMARY KEY,
@@ -32,23 +31,26 @@ func InitDB() {
 		password_hash TEXT NOT NULL,
 		last_seen TIMESTAMP DEFAULT NOW()
 	);
-	CREATE TABLE IF NOT EXISTS chats (
+	
+	CREATE TABLE IF NOT EXISTS rooms (
 		id SERIAL PRIMARY KEY,
-		name VARCHAR(100), 
-		is_group BOOLEAN DEFAULT FALSE,
-		created_at TIMESTAMP DEFAULT NOW()
+		code VARCHAR(10) UNIQUE NOT NULL,
+		creator_id INTEGER REFERENCES users(id) ON DELETE CASCADE
 	);
-	CREATE TABLE IF NOT EXISTS chat_members (
-		chat_id INTEGER REFERENCES chats(id) ON DELETE CASCADE,
+	
+	CREATE TABLE IF NOT EXISTS room_participants (
+		id SERIAL PRIMARY KEY,
+		room_id INTEGER REFERENCES rooms(id) ON DELETE CASCADE,
 		user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
-		PRIMARY KEY (chat_id, user_id)
+		UNIQUE(room_id, user_id)
 	);
+	
 	CREATE TABLE IF NOT EXISTS messages (
-		id BIGSERIAL PRIMARY KEY,
-		chat_id INTEGER REFERENCES chats(id) ON DELETE CASCADE,
-		sender_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
-		content TEXT NOT NULL,
-		created_at TIMESTAMP DEFAULT NOW()
+    id SERIAL PRIMARY KEY,
+    room_id INTEGER REFERENCES rooms(id) ON DELETE CASCADE,
+    sender_nick VARCHAR(50),
+    text TEXT NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 	);`
 
 	_, err = DB.Exec(schema)

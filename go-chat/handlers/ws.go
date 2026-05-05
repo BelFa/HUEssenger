@@ -1,13 +1,11 @@
 package handlers
 
 import (
-	"database/sql"
 	"log"
 	"net/http"
 	"sync"
-	"time"
 
-	"go-chat/database" // ВАЖНО: импортируем твой пакет
+	"go-chat/database"
 
 	"github.com/gorilla/websocket"
 	_ "github.com/lib/pq"
@@ -26,8 +24,10 @@ type WSMessage struct {
 	Code          string `json:"code,omitempty"`
 	Text          string `json:"text,omitempty"`
 	ChatID        int    `json:"chat_id,omitempty"`
+	RoomID        int    `json:"room_id,omitempty"` // Добавлено: вдруг фронт шлет это поле
 	RequesterNick string `json:"requester_nick,omitempty"`
 	TargetNick    string `json:"target_nick,omitempty"`
+	Sender        string `json:"sender,omitempty"`
 }
 
 func ServeWS(w http.ResponseWriter, r *http.Request) {
@@ -39,19 +39,21 @@ func ServeWS(w http.ResponseWriter, r *http.Request) {
 
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
-		log.Println(err)
+		log.Println("Ошибка WS:", err)
 		return
 	}
 
 	mu.Lock()
 	clients[userNick] = conn
 	mu.Unlock()
+	log.Printf("✅ Пользователь %s подключился к WebSocket", userNick)
 
 	defer func() {
 		mu.Lock()
 		delete(clients, userNick)
 		mu.Unlock()
 		conn.Close()
+		log.Printf("❌ Пользователь %s отключился", userNick)
 	}()
 
 	for {
@@ -60,78 +62,199 @@ func ServeWS(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 
+		// Логируем все входящие пакеты для отладки
+		log.Printf("📥 Получено WS сообщение: %+v", msg)
+
 		switch msg.Type {
 		case "join_request":
 			handleJoinRequest(conn, userNick, msg.Code)
-		case "approve_join":
+		case "approve_join": // Владелец одобряет запрос по коду
 			handleDecision(msg.Code, msg.RequesterNick, true)
 		case "reject_join":
 			handleDecision(msg.Code, msg.RequesterNick, false)
+		case "invite":
+			log.Printf("📩 Попытка инвайта: от %s к %s", userNick, msg.TargetNick)
+			handleInvite(msg.TargetNick, msg.Code, userNick)
+		case "accept_invite": // Приглашенный принимает инвайт
+			handleAcceptInvite(msg.Code, userNick)
+		case "message":
+			handleChatMessage(msg)
+		default:
+			log.Println("⚠️ Неизвестный тип сообщения:", msg.Type)
 		}
 	}
 }
 
-func handleJoinRequest(conn *websocket.Conn, requesterNick string, code string) {
-	var creatorNick string
-	// ИСПОЛЬЗУЕМ database.DB
-	err := database.DB.QueryRow(`
-		SELECT u.username FROM rooms r 
-		JOIN users u ON r.creator_id = u.id 
-		WHERE r.code = $1`, code).Scan(&creatorNick)
+func handleInvite(targetNick string, roomCode string, senderNick string) {
+	mu.Lock()
+	targetConn, isOnline := clients[targetNick]
+	mu.Unlock()
 
-	if err == sql.ErrNoRows {
-		conn.WriteJSON(map[string]string{"type": "error", "message": "Комната не найдена"})
+	// Находим ID комнаты
+	var roomID int
+	err := database.DB.QueryRow("SELECT id FROM rooms WHERE code = $1", roomCode).Scan(&roomID)
+	if err != nil {
+		log.Println("❌ Комната не найдена при инвайте:", roomCode)
 		return
 	}
 
-	requestKey := code + "_" + requesterNick
-	pendingRequests.Store(requestKey, true)
+	// Добавляем приглашённого в участники (на всякий случай)
+	_, err = database.DB.Exec(`
+		INSERT INTO room_participants (room_id, user_id) 
+		SELECT $1, id FROM users WHERE username = $2 
+		ON CONFLICT DO NOTHING`, roomID, targetNick)
 
-	mu.Lock()
-	if creatorConn, ok := clients[creatorNick]; ok {
-		creatorConn.WriteJSON(map[string]interface{}{
-			"type":           "incoming_request",
-			"requester_nick": requesterNick,
-			"room_code":      code,
+	if err != nil {
+		log.Println("Ошибка добавления участника при инвайте:", err)
+	}
+
+	// Отправляем правильный тип уведомления
+	if isOnline {
+		err = targetConn.WriteJSON(map[string]interface{}{
+			"type":        "incoming_invite", // ← ИСПРАВИЛИ
+			"room_code":   roomCode,
+			"sender_nick": senderNick,
 		})
-	}
-	mu.Unlock()
-
-	time.AfterFunc(30*time.Second, func() {
-		if _, exists := pendingRequests.Load(requestKey); exists {
-			pendingRequests.Delete(requestKey)
-			mu.Lock()
-			if reqConn, ok := clients[requesterNick]; ok {
-				reqConn.WriteJSON(map[string]string{"type": "join_rejected", "reason": "timeout"})
-			}
-			mu.Unlock()
-		}
-	})
-}
-
-func handleDecision(code string, requesterNick string, approved bool) {
-	requestKey := code + "_" + requesterNick
-	pendingRequests.Delete(requestKey)
-
-	mu.Lock()
-	reqConn, isOnline := clients[requesterNick]
-	mu.Unlock()
-
-	if !isOnline {
-		return
-	}
-
-	if approved {
-		// ИСПОЛЬЗУЕМ database.DB
-		_, err := database.DB.Exec(`
-			INSERT INTO room_participants (room_id, user_id) 
-			SELECT id, (SELECT id FROM users WHERE username = $2) 
-			FROM rooms WHERE code = $1`, code, requesterNick)
-
-		if err == nil {
-			reqConn.WriteJSON(map[string]string{"type": "join_approved", "code": code})
+		if err != nil {
+			log.Println("Ошибка отправки уведомления:", err)
 		}
 	} else {
-		reqConn.WriteJSON(map[string]string{"type": "join_rejected", "reason": "denied"})
+		log.Printf("Пользователь %s не в сети, уведомление не отправлено", targetNick)
+	}
+}
+
+func handleAcceptInvite(roomCode string, acceptingUserNick string) {
+	var roomID int
+	err := database.DB.QueryRow("SELECT id FROM rooms WHERE code = $1", roomCode).Scan(&roomID)
+	if err == nil {
+		// Записываем того, кто принял инвайт, в БД
+		database.DB.Exec("INSERT INTO room_participants (room_id, user_id) SELECT $1, id FROM users WHERE username = $2 ON CONFLICT DO NOTHING", roomID, acceptingUserNick)
+	}
+
+	mu.Lock()
+	targetConn, isOnline := clients[acceptingUserNick]
+	mu.Unlock()
+
+	if isOnline {
+		targetConn.WriteJSON(map[string]interface{}{
+			"type": "join_approved",
+			"code": roomCode,
+		})
+	}
+}
+
+func handleChatMessage(msg WSMessage) {
+	// Защита: ищем ID комнаты либо в chat_id, либо в room_id
+	actualRoomID := msg.ChatID
+	if msg.RoomID != 0 {
+		actualRoomID = msg.RoomID
+	}
+
+	if actualRoomID == 0 || msg.Sender == "" || msg.Text == "" {
+		log.Println("❌ Ошибка: В сообщении отсутствуют важные данные! ID комнаты, текст или отправитель пусты.")
+		return
+	}
+
+	// 1. Сохраняем в БД
+	_, err := database.DB.Exec(
+		"INSERT INTO messages (room_id, sender_nick, text) VALUES ($1, $2, $3)",
+		actualRoomID, msg.Sender, msg.Text,
+	)
+	if err != nil {
+		log.Println("❌ Ошибка сохранения сообщения в БД:", err)
+		return
+	}
+
+	// 2. Ищем участников комнаты
+	rows, err := database.DB.Query(`
+		SELECT u.username FROM room_participants rp
+		JOIN users u ON rp.user_id = u.id
+		WHERE rp.room_id = $1`, actualRoomID)
+
+	if err != nil {
+		log.Println("❌ Ошибка получения участников чата:", err)
+		return
+	}
+	defer rows.Close()
+
+	var participants []string
+	for rows.Next() {
+		var nick string
+		rows.Scan(&nick)
+		participants = append(participants, nick)
+	}
+
+	// 3. Рассылаем всем онлайн-участникам
+	mu.Lock()
+	defer mu.Unlock()
+	for _, pNick := range participants {
+		if conn, ok := clients[pNick]; ok {
+			conn.WriteJSON(map[string]interface{}{
+				"type":    "message",
+				"room_id": actualRoomID, // Отправляем обратно room_id
+				"sender":  msg.Sender,
+				"text":    msg.Text,
+			})
+		}
+	}
+	log.Printf("✉️ Сообщение от %s разослано %d участникам чата", msg.Sender, len(participants))
+}
+
+func handleJoinRequest(conn *websocket.Conn, requesterNick string, roomCode string) {
+	var ownerID int
+	// Ищем ID создателя комнаты
+	err := database.DB.QueryRow("SELECT creator_id FROM rooms WHERE code = $1", roomCode).Scan(&ownerID)
+	if err != nil {
+		conn.WriteJSON(map[string]interface{}{"type": "join_rejected"})
+		return
+	}
+
+	var ownerNick string
+	// Узнаем ник создателя
+	err = database.DB.QueryRow("SELECT username FROM users WHERE id = $1", ownerID).Scan(&ownerNick)
+	if err != nil {
+		conn.WriteJSON(map[string]interface{}{"type": "join_rejected"})
+		return
+	}
+
+	mu.Lock()
+	ownerConn, isOnline := clients[ownerNick]
+	mu.Unlock()
+
+	if isOnline {
+		// Пересылаем запрос владельцу (у него вылезет модалка)
+		ownerConn.WriteJSON(map[string]interface{}{
+			"type":           "incoming_request",
+			"requester_nick": requesterNick,
+			"room_code":      roomCode,
+		})
+	} else {
+		// ВЛАДЕЛЕЦ НЕ В СЕТИ — убиваем Ждуна сразу
+		conn.WriteJSON(map[string]interface{}{"type": "join_rejected"})
+	}
+}
+
+func handleDecision(roomCode string, requesterNick string, isApproved bool) {
+	mu.Lock()
+	targetConn, isOnline := clients[requesterNick]
+	mu.Unlock()
+
+	if isApproved {
+		var roomID int
+		err := database.DB.QueryRow("SELECT id FROM rooms WHERE code = $1", roomCode).Scan(&roomID)
+		if err == nil {
+			database.DB.Exec("INSERT INTO room_participants (room_id, user_id) SELECT $1, id FROM users WHERE username = $2 ON CONFLICT DO NOTHING", roomID, requesterNick)
+		}
+
+		if isOnline {
+			targetConn.WriteJSON(map[string]interface{}{
+				"type": "join_approved",
+				"code": roomCode,
+			})
+		}
+	} else {
+		if isOnline {
+			targetConn.WriteJSON(map[string]interface{}{"type": "join_rejected"})
+		}
 	}
 }

@@ -63,31 +63,3 @@ func LoginHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(user)
 }
-
-func CreateRoomHandler(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		CreatorID int    `json:"creator_id"`
-		Code      string `json:"code"`
-	}
-
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "Bad request", http.StatusBadRequest)
-		return
-	}
-
-	var roomID int
-	err := database.DB.QueryRow(
-		"INSERT INTO rooms (code, creator_id) VALUES ($1, $2) RETURNING id",
-		req.Code, req.CreatorID,
-	).Scan(&roomID)
-
-	if err != nil {
-		http.Error(w, "Код комнаты уже занят", http.StatusConflict)
-		return
-	}
-
-	database.DB.Exec("INSERT INTO room_participants (room_id, user_id) VALUES ($1, $2)", roomID, req.CreatorID)
-
-	w.WriteHeader(http.StatusCreated)
-	json.NewEncoder(w).Encode(map[string]interface{}{"status": "ok", "room_id": roomID})
-}
